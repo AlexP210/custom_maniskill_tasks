@@ -199,7 +199,7 @@ class PegInsertionDistractorsMixin(DistractorRobotsMixin):
         if not self._pegs:
             return super().distractor_actions()
         dev = self.device
-        t = self.elapsed_steps.to(dev).long().reshape(-1)
+        t = self._script_time()
         if not hasattr(self, "_peg_phase_of_step"):
             self._peg_phase_of_step = torch.tensor([i for i, p in enumerate(PEG_CYCLE) for _ in range(p.steps)], device=dev)
             self._peg_gripper = torch.tensor([p.gripper for p in PEG_CYCLE], dtype=torch.float32, device=dev)

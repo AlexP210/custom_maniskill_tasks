@@ -118,6 +118,13 @@ from custom_maniskill_tasks.distractor_tasks import (
     PickCubeDistractorEnv,
     PickCubeShuffledPositionsDistractorEnv,
 )
+# PickCube-ProprioDistractors: PickCube-v1.1 with noisy grasp / cube-position sensors (see `proprio_distractors`)
+from custom_maniskill_tasks.proprio_distractors import (
+    CUBE_SENSOR_MODES,
+    GRASP_SENSOR_MODES,
+    GRASP_SENSORS,
+    PickCubeProprioDistractorsEnv,
+)
 from custom_maniskill_tasks.wrappers import (
     DINORewardWrapper,
     FrameSkip,
@@ -129,6 +136,10 @@ from custom_maniskill_tasks.wrappers import (
 )
 
 __all__ = [
+    "CUBE_SENSOR_MODES",
+    "GRASP_SENSOR_MODES",
+    "GRASP_SENSORS",
+    "PickCubeProprioDistractorsEnv",
     "DISTRACTOR_STATIONS",
     "DISTRACTOR_TASKS",
     "DISTRACTOR_TASK_CLASSES",

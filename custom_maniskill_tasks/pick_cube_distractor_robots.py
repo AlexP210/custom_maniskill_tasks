@@ -169,7 +169,7 @@ class PickCubeDistractorsMixin(DistractorRobotsMixin):
         if not self._picks:
             return super().distractor_actions()
         dev = self.device
-        t = self.elapsed_steps.to(dev).long().reshape(-1)
+        t = self._script_time()
         bounds = np.cumsum([s for _, s, _, _ in PICK_CUBE_SCRIPT[:-1]])  # phase k starts at bounds[k-1]
         actions = {}
         for k, name in enumerate(self.distractor_names):

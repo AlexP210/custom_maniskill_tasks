@@ -175,7 +175,20 @@ class DistractorRobotsMixin:
     distractor_control_mode: str = "pd_ee_delta_pos"
     """The distractor robots' controller; `distractor_actions` must emit its action."""
 
-    def __init__(self, *args, distractor_robots=None, distractor_tour_start=None, distractors_still=False, **kwargs):
+    def __init__(self, *args, distractor_robots=None, distractor_tour_start=None, distractors_still=False,
+                 distractor_start_range=None, **kwargs):
+        if distractor_start_range is not None:
+            lo, hi = distractor_start_range
+            if any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in (lo, hi)) or lo > hi:
+                raise ValueError(f"distractor_start_range={distractor_start_range!r}: expected two ints (lo, hi), lo <= hi")
+            distractor_start_range = (int(lo), int(hi))
+        self.distractor_start_range = distractor_start_range
+        """None: each distractor starts its script after 0..`distractor_max_start_delay` idle steps. (lo, hi):
+        the start step is drawn uniformly from lo..hi inclusive, from a stream of its own (`_draw_start_range`),
+        so every other draw -- objects, goals, alignment -- is what the seed gives without it. A negative start -s means the script began s steps before the episode: `reset` pre-rolls
+        those steps (`_preroll_distractors`), so the episode opens with the distractor mid-trajectory -- e.g.
+        (-50, 50) puts it anywhere along its script, decorrelating its state from the episode clock."""
+        self._preroll_t = None
         if not isinstance(distractors_still, (bool, np.bool_)):
             raise ValueError(f"distractors_still={distractors_still!r}: expected a bool")
         self.distractors_still = bool(distractors_still)
@@ -259,6 +272,7 @@ class DistractorRobotsMixin:
         if not self.distractor_names:
             return
         self._initialize_distractors(env_idx)
+        self._draw_start_range(env_idx)
         if self.distractors_still:
             # every script treats a step before its delay as "not started": zero arm action, gripper open
             self._distractor_delay[:, env_idx] = NEVER_STARTS
@@ -296,6 +310,75 @@ class DistractorRobotsMixin:
             self.distractor_cubes[name].set_linear_velocity(torch.zeros(b, 3, device=self.device))
             self.distractor_cubes[name].set_angular_velocity(torch.zeros(b, 3, device=self.device))
 
+    def _draw_start_range(self, env_idx):
+        """With `distractor_start_range`, replace this episode's start steps (drawn 0..max as ever, so the
+        stream every other per-episode draw comes from is consumed exactly as without it) by ones from the
+        range, from a stream of their own: a seed gives the same scene as without the range, only the timing differs."""
+        if self.distractor_start_range is None:
+            return
+        lo, hi = self.distractor_start_range
+        seeds = np.asarray(self._episode_seed)[env_idx.cpu().numpy()]
+        draw = int(getattr(self, "distractor_draw", 0))
+        starts = np.array([np.random.RandomState(((int(seed) ^ 0x57A27D1E) + 0x9E3779B1 * draw) % 2**32)
+                           .randint(lo, hi + 1, size=len(self.distractor_names)) for seed in seeds]).T  # (stations, b)
+        self._distractor_delay[:, env_idx] = torch.as_tensor(starts, dtype=torch.long, device=self.device)
+
+    def _script_time(self) -> torch.Tensor:
+        """(num_envs,) long: the episode step the distractor scripts read -- `elapsed_steps`, or the
+        pre-roll's negative step while `reset` runs the scripts ahead of the episode."""
+        if self._preroll_t is not None:
+            return self._preroll_t
+        return self.elapsed_steps.to(self.device).long().reshape(-1)
+
+    def _preroll_distractors(self, options) -> bool:
+        """Run the distractor scripts through the steps before the episode began, for the envs just reset
+        whose start step is negative: with the script clock at -n..-1, a start of -s makes the robot active
+        for the last s of them. Only the distractors (robots and their objects) of those envs keep the
+        result; the agent's side of the scene and every other env go back to the state before the pre-roll.
+        Returns whether anything ran."""
+        options = options or {}
+        if not self.distractor_names or options.get("env_states") is not None:
+            return False
+        dev = self.device
+        idx = options.get("env_idx")
+        idx = torch.arange(self.num_envs, device=dev) if idx is None else torch.as_tensor(idx, device=dev).long().reshape(-1)
+        lead = (-self._distractor_delay[:, idx]).clamp(min=0)
+        n = int(lead.max()) if lead.numel() else 0
+        if n == 0:
+            return False
+        before = self.get_state_dict()
+        try:
+            for j in range(n):
+                self._preroll_t = torch.full((self.num_envs,), j - n, dtype=torch.long, device=dev)
+                for name, action in self.distractor_actions().items():
+                    self.distractors[name].set_action(action)
+                if self.gpu_sim_enabled:
+                    self.scene.px.gpu_apply_articulation_target_position()
+                    self.scene.px.gpu_apply_articulation_target_velocity()
+                for _ in range(self._sim_steps_per_control):
+                    if self.agent is not None:
+                        self.agent.before_simulation_step()
+                    for robot in self.distractors.values():
+                        robot.before_simulation_step()
+                    self.scene.step()
+                if self.gpu_sim_enabled:
+                    self.scene._gpu_fetch_all()
+        finally:
+            self._preroll_t = None
+        after = self.get_state_dict()
+        keep = torch.zeros(self.num_envs, dtype=torch.bool, device=before["actors"][next(iter(before["actors"]))].device)
+        keep[idx.to(keep.device)] = True
+        objects = self._distractor_objects()
+        for name in self.distractor_names:
+            for kind, key in (("articulations", self.distractors[name].robot.name), ("actors", objects[name].name)):
+                before[kind][key][keep] = after[kind][key][keep]
+        self.set_state_dict(before)
+        for robot in self.distractors.values():
+            robot.controller.reset()
+        if self.agent is not None:
+            self.agent.controller.reset()
+        return True
+
     def _distractor_base_xy(self, name: str, env_idx) -> torch.Tensor:
         """(len(env_idx), 2) world xy of distractor `name`'s base this episode: its station's, fixed."""
         return torch.tensor(STATIONS[name].base, dtype=torch.float32, device=self.device).expand(len(env_idx), 2)
@@ -318,12 +401,16 @@ class DistractorRobotsMixin:
         # as BaseEnv.reset does for the agent: after the poses reach the sim
         for robot in self.distractors.values():
             robot.controller.reset()
+        options = kwargs.get("options", args[1] if len(args) > 1 else None)
+        if self._preroll_distractors(options):
+            info = self.get_info()  # the first observation must show the pre-rolled distractors
+            out = (self.get_obs(info), info)
         return out
 
     # ------------------------------------------------------------------ script
     def distractor_actions(self) -> dict[str, torch.Tensor]:
         """Each distractor's (num_envs, 4) `pd_ee_delta_pos` action for the coming step."""
-        t = self.elapsed_steps.to(self.device).long().reshape(-1)
+        t = self._script_time()
         actions = {}
         for k, name in enumerate(self.distractor_names):
             station, robot, cube = STATIONS[name], self.distractors[name], self.distractor_cubes[name]

@@ -48,6 +48,8 @@ TASKS_IN_USE = (
     "LiftPegUpright-MultiArmDistractors",
     "PickCube-MultiArmDistractors",
     "PickCube-MultiArmDistractors-ShuffledPositions",
+    # PickCube-v1.1 with optional noisy grasp / cube-position sensors (see `proprio_distractors`)
+    "PickCube-ProprioDistractors",
     # stock ManiSkill tasks that older datasets and configs still name
     "PushCube-v1",
     "PickCube-v1",
