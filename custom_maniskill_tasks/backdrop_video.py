@@ -5,9 +5,15 @@
     make_env("PickCube-MultiArmDistractors", background_video={"path": "/data/.../factory_clips", "frames": 100, "width": 640})
 
 `path` may be a folder: every `*.mp4` in it (sorted) is a clip, and each episode shows ONE of them,
-drawn per env from the episode seed (together with the entry frame; same stream as the single clip's
-entry frame, so a one-clip spec draws exactly what it always did). Each clip loops on its own and
-`frames` caps every clip. Cost is the sum of the clips' frames x num_envs actors.
+drawn per env together with the entry frame. Each clip loops on its own and `frames` caps every clip.
+Cost is the sum of the clips' frames x num_envs actors.
+
+The draw comes from the episode seed and a per-env count of unseeded resets, in a stream of its own. A
+seeded reset (`reset(seed=...)`, as the evaluators do) restarts the count, so a seed always gives the same
+clip and entry frame; each unseeded reset (as the online trainer does) advances it, so consecutive episodes
+get fresh draws. (ManiSkill leaves the episode seed unchanged across unseeded resets, so drawing from the
+seed alone, as this did until 2026-12-06, repeated one clip and entry frame in every unseeded episode.) With
+the count at 0 the draw is what it always was, so a seeded one-clip spec is unchanged.
 
 `BackdropVideoMixin` stands a 4 x 2.25 m (16:9) screen upright on the floor behind the distractor
 stations (`BACKDROP_X`, facing +x, i.e. towards the scene camera), filling the scene camera's view
@@ -207,6 +213,8 @@ class BackdropVideoMixin:
         self._backdrop_offset = None
         self._backdrop_clip = None
         self._backdrop_counts = None
+        self._backdrop_draws = None  # (num_envs,) unseeded resets since the last seeded one
+        self._reset_seeded = True
         super().__init__(*args, **kwargs)
 
     def _load_scene(self, options: dict):
@@ -214,7 +222,7 @@ class BackdropVideoMixin:
         built = None if self._backdrop_spec is None else build_backdrop(self, self._backdrop_spec)
         self._backdrop = None if built is None else built[:2]  # (the quads' Actor, total frames)
         self._backdrop_counts = None if built is None else built[2]  # frames of each clip
-        self._backdrop_clip = self._backdrop_offset = None
+        self._backdrop_clip = self._backdrop_offset = self._backdrop_draws = None
 
     def _show_backdrop_frames(self, frame, env_idx=None) -> None:
         """Put frame `frame[j]` of each env in `env_idx` (all if None) on the wall and park the rest."""
@@ -233,6 +241,10 @@ class BackdropVideoMixin:
         p = torch.stack([torch.full_like(z, on[0]), torch.full_like(z, on[1]), z], dim=-1)
         q = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device).expand(len(z), 4)
         actor.set_pose(Pose.create_from_pq(p, q))
+
+    def reset(self, seed=None, options=None):
+        self._reset_seeded = seed is not None
+        return super().reset(seed=seed, options=options)
 
     def _backdrop_frame(self, steps):
         """(num_envs,) index of the quad each env shows `steps` env steps into its episode: its clip's
@@ -254,10 +266,14 @@ class BackdropVideoMixin:
         if self._backdrop_offset is None or len(self._backdrop_offset) != self.num_envs:
             self._backdrop_offset = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self._backdrop_clip = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        seeds = np.asarray(self._episode_seed)[env_idx.cpu().numpy()]
+        if self._backdrop_draws is None or len(self._backdrop_draws) != self.num_envs:
+            self._backdrop_draws = np.zeros(self.num_envs, dtype=np.int64)
+        idx = env_idx.cpu().numpy()
+        self._backdrop_draws[idx] = 0 if self._reset_seeded else self._backdrop_draws[idx] + 1
+        seeds = np.asarray(self._episode_seed)[idx]
         clips, starts = [], []
-        for seed in seeds:
-            rng = np.random.RandomState((int(seed) ^ 0xBAC4D209) % 2**32)
+        for seed, n in zip(seeds, self._backdrop_draws[idx]):
+            rng = np.random.RandomState(((int(seed) ^ 0xBAC4D209) + 0x9E3779B1 * int(n)) % 2**32)
             clip = rng.randint(len(counts)) if len(counts) > 1 else 0  # one clip draws nothing extra
             clips.append(clip)
             starts.append(rng.randint(counts[clip]))
